@@ -1,0 +1,345 @@
+// tiktokrich – Web-Oberfläche (ohne Build-Schritt, ohne Abhängigkeiten)
+const $ = (id) => document.getElementById(id);
+const state = { chats: [], current: null, models: [], defaultModel: "sonnet", running: false, loginTimer: null };
+
+async function api(path, opts = {}) {
+  const res = await fetch("/api" + path, {
+    method: opts.method || "GET",
+    headers: opts.body !== undefined ? { "content-type": "application/json" } : {},
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+  if (res.status === 401 && path !== "/session") { show("lock"); throw new Error("Passwort nötig"); }
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) throw new Error((data && data.error) || text || res.statusText);
+  return data;
+}
+
+function show(screen) {
+  for (const s of ["lock", "login", "app"]) $(s).classList.toggle("hidden", s !== screen);
+}
+
+// ---------- Start ----------
+async function boot() {
+  const s = await api("/session");
+  if (!s.unlocked) return show("lock");
+  const st = await api("/auth/status").catch((e) => ({ loggedIn: false, error: e.message }));
+  if (!st.loggedIn) return openLogin(st.error);
+  $("account-name").textContent = st.email || (st.tokenLogin ? "Token-Login" : "Angemeldet");
+  show("app");
+  await Promise.all([loadModels(), loadChats()]);
+  if (state.chats[0]) openChat(state.chats[0].id); else newChatView();
+}
+
+$("lock-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try { await api("/session", { method: "POST", body: { password: $("lock-pw").value } }); boot(); }
+  catch (err) { $("lock-err").textContent = err.message; }
+};
+
+// ---------- Claude-Login (claude auth login im Hintergrund-Terminal) ----------
+async function openLogin(err) {
+  show("login");
+  $("login-err").textContent = err || "";
+  const st = await api("/auth/login").catch(() => ({ active: false }));
+  renderLogin(st);
+  if (st.active && st.running) pollLogin();
+}
+
+function renderLogin(st) {
+  const step2 = st.active && st.running && st.url;
+  $("login-step1").classList.toggle("hidden", !!(st.active && st.running));
+  $("login-step2").classList.toggle("hidden", !step2);
+  if (st.url) $("login-url").href = st.url;
+  $("login-out").textContent = st.output || "";
+  // letzte Meldung der CLI nach einer Eingabe (z. B. "That doesn't look like the full code…")
+  const lines = (st.output || "").split("\n").filter((l) => l.trim() && !/Paste code here/.test(l));
+  const afterInput = /Paste code here[^\n]*>\s*\S/.test(st.output || "");
+  $("login-wait").textContent = st.active && st.running && !st.url ? "Starte Claude-CLI…"
+    : afterInput && lines.length ? "Claude sagt: " + lines[lines.length - 1] : "";
+}
+
+function pollLogin() {
+  clearInterval(state.loginTimer);
+  state.loginTimer = setInterval(async () => {
+    const st = await api("/auth/login").catch(() => null);
+    if (!st) return;
+    renderLogin(st);
+    if (!st.active || !st.running) {
+      clearInterval(state.loginTimer);
+      const status = await api("/auth/status").catch(() => ({}));
+      if (status.loggedIn) boot();
+      else if (st.active) $("login-err").textContent = "Anmeldung nicht geklappt – siehe Terminal-Ausgabe. Nochmal versuchen?";
+    }
+  }, 1000);
+}
+
+$("login-start").onclick = async () => {
+  $("login-err").textContent = "";
+  try {
+    const st = await api("/auth/login", { method: "POST", body: { console: $("login-console").checked } });
+    renderLogin(st);
+    pollLogin();
+  } catch (e) { $("login-err").textContent = e.message; }
+};
+
+$("code-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api("/auth/login/input", { method: "POST", body: { text: $("code").value } });
+    $("code").value = "";
+    $("login-wait").textContent = "Prüfe Code…";
+  } catch (err) { $("login-err").textContent = err.message; }
+};
+
+$("login-cancel").onclick = async () => {
+  clearInterval(state.loginTimer);
+  await api("/auth/login", { method: "DELETE" });
+  renderLogin({ active: false });
+};
+
+$("token-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try { await api("/auth/token", { method: "POST", body: { token: $("token").value } }); $("token").value = ""; boot(); }
+  catch (err) { $("login-err").textContent = err.message; }
+};
+
+$("logout").onclick = async () => {
+  if (!confirm("Claude-Login auf diesem Server abmelden?")) return;
+  await api("/auth/logout", { method: "POST" });
+  openLogin();
+};
+
+// ---------- Modelle ----------
+async function loadModels() {
+  const r = await api("/models").catch(() => ({ models: [], default: "sonnet" }));
+  state.models = r.models;
+  state.defaultModel = localStorage.getItem("model") || r.default;
+  renderModels(state.defaultModel);
+}
+
+function renderModels(selected) {
+  const sel = $("model");
+  sel.innerHTML = "";
+  const list = [...state.models];
+  if (selected && !list.some((m) => m.id === selected)) list.unshift({ id: selected, name: selected });
+  for (const m of list) {
+    const o = document.createElement("option");
+    o.value = m.id; o.textContent = m.name; o.selected = m.id === selected;
+    sel.appendChild(o);
+  }
+}
+
+$("model").onchange = async () => {
+  const m = $("model").value;
+  localStorage.setItem("model", m);
+  if (state.current) await api(`/chats/${state.current.id}`, { method: "PATCH", body: { model: m } }).catch(() => {});
+};
+
+// ---------- Chats ----------
+async function loadChats() {
+  state.chats = await api("/chats");
+  renderChatList();
+}
+
+function renderChatList() {
+  const nav = $("chat-list");
+  nav.innerHTML = "";
+  for (const c of state.chats) {
+    const el = document.createElement("div");
+    el.className = "chat-item" + (state.current && state.current.id === c.id ? " active" : "");
+    const span = document.createElement("span");
+    span.textContent = c.title;
+    const del = document.createElement("button");
+    del.textContent = "✕"; del.title = "Löschen";
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`„${c.title}“ löschen?`)) return;
+      await api(`/chats/${c.id}`, { method: "DELETE" });
+      if (state.current && state.current.id === c.id) newChatView();
+      loadChats();
+    };
+    el.append(span, del);
+    el.onclick = () => { openChat(c.id); $("app").classList.remove("menu-open"); };
+    nav.appendChild(el);
+  }
+}
+
+function newChatView() {
+  state.current = null;
+  $("chat-title").textContent = "Neuer Chat";
+  renderModels(localStorage.getItem("model") || state.defaultModel);
+  renderMessages([]);
+  renderChatList();
+  $("input").focus();
+}
+
+async function openChat(id) {
+  const chat = await api(`/chats/${id}`);
+  state.current = chat;
+  $("chat-title").textContent = chat.title;
+  renderModels(chat.model);
+  renderMessages(chat.messages);
+  renderChatList();
+  setRunning(chat.running);
+  if (chat.running) waitForRun(id);
+}
+
+// Läuft noch eine Antwort (z. B. Seite neu geladen)? Dann nachschauen, bis sie fertig ist.
+async function waitForRun(id) {
+  while (state.current && state.current.id === id) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const chat = await api(`/chats/${id}`).catch(() => null);
+    if (!chat || chat.running) continue;
+    if (state.current && state.current.id === id) { state.current = chat; renderMessages(chat.messages); setRunning(false); }
+    return;
+  }
+}
+
+$("new-chat").onclick = () => { newChatView(); $("app").classList.remove("menu-open"); };
+$("menu").onclick = () => $("app").classList.toggle("menu-open");
+$("backdrop").onclick = () => $("app").classList.remove("menu-open");
+
+// ---------- Nachrichten ----------
+function renderMessages(msgs) {
+  const box = $("messages");
+  box.innerHTML = "";
+  if (!msgs.length) {
+    box.innerHTML = '<div class="empty"><div class="logo">✳</div><p>Worüber willst du reden?</p></div>';
+    return;
+  }
+  for (const m of msgs) box.appendChild(messageEl(m));
+  box.scrollTop = box.scrollHeight;
+}
+
+function messageEl(m) {
+  const el = document.createElement("div");
+  el.className = `msg ${m.role}` + (m.error ? " error" : "");
+  if (m.role === "user") el.textContent = m.text;
+  else el.innerHTML = markdown(m.text);
+  return el;
+}
+
+function setRunning(on) {
+  state.running = on;
+  $("send").classList.toggle("hidden", on);
+  $("stop").classList.toggle("hidden", !on);
+}
+
+$("stop").onclick = () => state.current && api(`/chats/${state.current.id}/stop`, { method: "POST" });
+
+$("input").addEventListener("input", autosize);
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
+    e.preventDefault();
+    $("composer").requestSubmit();
+  }
+});
+function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px"; }
+
+$("composer").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("input").value.trim();
+  if (!text || state.running) return;
+  const model = $("model").value;
+  if (!state.current) {
+    state.current = await api("/chats", { method: "POST", body: { model } });
+    state.current.messages = [];
+  }
+  const id = state.current.id;
+  $("input").value = ""; autosize();
+  const box = $("messages");
+  if (!state.current.messages.length) box.innerHTML = "";
+  state.current.messages.push({ role: "user", text });
+  box.appendChild(messageEl({ role: "user", text }));
+  const out = document.createElement("div");
+  out.className = "msg assistant cursor";
+  box.appendChild(out);
+  box.scrollTop = box.scrollHeight;
+  setRunning(true);
+
+  let answer = "";
+  try {
+    const res = await fetch(`/api/chats/${id}/messages`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, model }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, i); buf = buf.slice(i + 2);
+        const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+        if (!data) continue;
+        const ev = JSON.parse(data);
+        if (ev.t === "text") {
+          answer += ev.d;
+          const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+          out.innerHTML = markdown(answer);
+          if (stick) box.scrollTop = box.scrollHeight;
+        } else if (ev.t === "done") {
+          if (ev.error) { out.classList.add("error"); out.innerHTML = markdown((answer ? answer + "\n\n" : "") + ev.error); }
+          if (ev.stopped) out.innerHTML = markdown(answer + "\n\n_(abgebrochen)_");
+        }
+      }
+    }
+  } catch (err) {
+    out.classList.add("error");
+    out.textContent = "Fehler: " + err.message;
+  } finally {
+    out.classList.remove("cursor");
+    setRunning(false);
+    if (state.current && state.current.id === id) {
+      const chat = await api(`/chats/${id}`).catch(() => null);
+      if (chat) { state.current = chat; $("chat-title").textContent = chat.title; }
+    }
+    loadChats();
+  }
+};
+
+// ---------- Mini-Markdown (sicher: erst escapen, dann formatieren) ----------
+function esc(s) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
+
+function inline(s) {
+  return s
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])[*_]([^*_\n]+)[*_](?=[\s).,!?:;]|$)/g, "$1<em>$2</em>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+}
+
+function markdown(src) {
+  const parts = src.split(/```/);
+  let html = "";
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const nl = part.indexOf("\n");
+      const code = nl >= 0 ? part.slice(nl + 1) : part;
+      html += `<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`;
+      return;
+    }
+    let list = null;
+    const close = () => { if (list) { html += `</${list}>`; list = null; } };
+    let para = [];
+    const flush = () => { if (para.length) { html += `<p>${para.join("<br>")}</p>`; para = []; } };
+    for (const raw of part.split("\n")) {
+      const line = esc(raw);
+      let m;
+      if (!raw.trim()) { flush(); close(); continue; }
+      if ((m = line.match(/^(#{1,6})\s+(.*)/))) { flush(); close(); const n = Math.min(m[1].length + 1, 4); html += `<h${n}>${inline(m[2])}</h${n}>`; continue; }
+      if ((m = line.match(/^\s*[-*•]\s+(.*)/))) { flush(); if (list !== "ul") { close(); html += "<ul>"; list = "ul"; } html += `<li>${inline(m[1])}</li>`; continue; }
+      if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { flush(); if (list !== "ol") { close(); html += "<ol>"; list = "ol"; } html += `<li>${inline(m[1])}</li>`; continue; }
+      close();
+      para.push(inline(line));
+    }
+    flush(); close();
+  });
+  return html;
+}
+
+boot().catch((e) => { document.body.insertAdjacentHTML("beforeend", `<p class="error" style="padding:20px">${esc(e.message)}</p>`); });

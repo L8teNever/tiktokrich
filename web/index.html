@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#141413">
+  <title>tiktokrich · Claude</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Passwort (nur wenn APP_PASSWORD gesetzt ist) -->
+  <section id="lock" class="screen hidden">
+    <form class="card" id="lock-form">
+      <h1>tiktokrich</h1>
+      <p class="muted">Diese Seite ist geschützt.</p>
+      <input type="password" id="lock-pw" placeholder="Passwort" autocomplete="current-password" required>
+      <button class="primary">Entsperren</button>
+      <p class="error" id="lock-err"></p>
+    </form>
+  </section>
+
+  <!-- Claude-Login -->
+  <section id="login" class="screen hidden">
+    <div class="card">
+      <div class="logo">✳</div>
+      <h1>Mit Claude anmelden</h1>
+      <p class="muted">Im Hintergrund läuft <code>claude auth login</code> im Terminal. Du meldest dich nur bei Claude an und fügst den Code hier ein.</p>
+
+      <div id="login-step1">
+        <button class="primary" id="login-start">Anmeldung starten</button>
+        <label class="small"><input type="checkbox" id="login-console"> Anthropic Console statt Claude-Abo</label>
+      </div>
+
+      <div id="login-step2" class="hidden">
+        <ol class="steps">
+          <li><a id="login-url" class="primary button" target="_blank" rel="noopener">Bei Claude anmelden ↗</a></li>
+          <li>Den angezeigten Code kopieren und hier einfügen:</li>
+        </ol>
+        <form id="code-form" class="row">
+          <input id="code" placeholder="Code von claude.ai" autocomplete="off" required>
+          <button class="primary">Fertig</button>
+        </form>
+        <button class="link" id="login-cancel">Abbrechen</button>
+      </div>
+
+      <p class="muted" id="login-wait"></p>
+      <p class="error" id="login-err"></p>
+      <details>
+        <summary>Terminal-Ausgabe</summary>
+        <pre id="login-out"></pre>
+      </details>
+      <details>
+        <summary>Alternative: Token einfügen</summary>
+        <p class="small muted">Auf einem Rechner mit Claude Code <code>claude setup-token</code> ausführen und den Token hier einfügen.</p>
+        <form id="token-form" class="row">
+          <input id="token" placeholder="sk-ant-oat01-…" autocomplete="off" required>
+          <button>Speichern</button>
+        </form>
+      </details>
+    </div>
+  </section>
+
+  <!-- Chat -->
+  <section id="app" class="hidden">
+    <aside id="side">
+      <button class="primary wide" id="new-chat">＋ Neuer Chat</button>
+      <nav id="chat-list"></nav>
+      <div class="account">
+        <div id="account-name" class="small muted"></div>
+        <button class="link small" id="logout">Abmelden</button>
+      </div>
+    </aside>
+    <div id="backdrop"></div>
+    <main>
+      <header>
+        <button id="menu" class="icon" aria-label="Menü">☰</button>
+        <div id="chat-title">Neuer Chat</div>
+        <select id="model" title="Modell"></select>
+      </header>
+      <div id="messages">
+        <div class="empty" id="empty">
+          <div class="logo">✳</div>
+          <p>Worüber willst du reden?</p>
+        </div>
+      </div>
+      <form id="composer">
+        <textarea id="input" rows="1" placeholder="Nachricht an Claude…" autofocus></textarea>
+        <button id="send" class="primary" aria-label="Senden">↑</button>
+        <button id="stop" type="button" class="hidden" aria-label="Stopp">■</button>
+      </form>
+    </main>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,279 @@
+//! Chatten: pro Nachricht startet `claude -p --output-format stream-json` (Abo-Login, kein API-Key).
+//! Ohne Tools, ohne MCPs, mit kurzem System-Prompt – das spart Tokens. Der Verlauf läuft über
+//! `--resume <session_id>`, die CLI muss also nicht jedes Mal den ganzen Chat geschickt bekommen.
+//! Die Antwort kommt als Server-Sent-Events Stück für Stück an die Seite.
+
+use std::convert::Infallible;
+use std::process::Stdio;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::Json;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
+
+use crate::store::{now, Chat, Message};
+use crate::{claude, App};
+
+type ApiErr = (StatusCode, String);
+
+fn not_found() -> ApiErr {
+    (StatusCode::NOT_FOUND, "Chat nicht gefunden".into())
+}
+
+fn valid_model(m: &str) -> bool {
+    Regex::new(r"^[\w.\-\[\]]{1,80}$").unwrap().is_match(m)
+}
+
+pub async fn list(State(app): State<App>) -> Json<Value> {
+    Json(json!(app.store.list()))
+}
+
+#[derive(Deserialize, Default)]
+pub struct CreateBody {
+    model: Option<String>,
+}
+
+pub async fn create(State(app): State<App>, body: Option<Json<CreateBody>>) -> Result<Json<Chat>, ApiErr> {
+    let model = body.and_then(|b| b.0.model).filter(|m| valid_model(m)).unwrap_or_else(|| app.cfg.default_model.clone());
+    let t = now();
+    let chat = Chat {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: "Neuer Chat".into(),
+        model,
+        session_id: None,
+        created: t,
+        updated: t,
+        messages: vec![],
+    };
+    app.store.save(&chat).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(chat))
+}
+
+pub async fn get(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiErr> {
+    let chat = app.store.get(&id).ok_or_else(not_found)?;
+    let running = app.runs.lock().unwrap().contains_key(&id);
+    let mut v = json!(chat);
+    v["running"] = json!(running);
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct RenameBody {
+    title: Option<String>,
+    model: Option<String>,
+}
+
+pub async fn rename(State(app): State<App>, Path(id): Path<String>, Json(body): Json<RenameBody>) -> Result<Json<Chat>, ApiErr> {
+    let mut chat = app.store.get(&id).ok_or_else(not_found)?;
+    if let Some(t) = body.title.map(|t| t.trim().chars().take(120).collect::<String>()).filter(|t| !t.is_empty()) {
+        chat.title = t;
+    }
+    if let Some(m) = body.model.filter(|m| valid_model(m)) {
+        chat.model = m;
+    }
+    app.store.save(&chat).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(chat))
+}
+
+pub async fn delete(State(app): State<App>, Path(id): Path<String>) -> Json<Value> {
+    if let Some(stop) = app.runs.lock().unwrap().remove(&id) {
+        let _ = stop.send(());
+    }
+    Json(json!({"ok": app.store.delete(&id)}))
+}
+
+pub async fn stop(State(app): State<App>, Path(id): Path<String>) -> Json<Value> {
+    let stop = app.runs.lock().unwrap().remove(&id);
+    let found = stop.map(|s| s.send(()).is_ok()).unwrap_or(false);
+    Json(json!({"ok": found}))
+}
+
+#[derive(Deserialize)]
+pub struct SendBody {
+    text: String,
+    model: Option<String>,
+}
+
+pub async fn send(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<SendBody>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiErr> {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Leere Nachricht".into()));
+    }
+    let mut chat = app.store.get(&id).ok_or_else(not_found)?;
+    let (stop_tx, stop_rx) = oneshot::channel();
+    {
+        let mut runs = app.runs.lock().unwrap();
+        if runs.contains_key(&id) {
+            return Err((StatusCode::CONFLICT, "Claude antwortet in diesem Chat noch".into()));
+        }
+        runs.insert(id.clone(), stop_tx);
+    }
+    if let Some(m) = body.model.filter(|m| valid_model(m)) {
+        if m != chat.model {
+            chat.model = m;
+        }
+    }
+    if chat.messages.is_empty() {
+        let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+        chat.title = if title.is_empty() { "Neuer Chat".into() } else { title };
+    }
+    chat.messages.push(Message { role: "user".into(), text: text.clone(), ts: now(), model: None, error: false });
+    chat.updated = now();
+    if let Err(e) = app.store.save(&chat) {
+        app.runs.lock().unwrap().remove(&id);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+
+    let (tx, rx) = mpsc::channel::<Value>(512);
+    tokio::spawn(run(app, chat, text, tx, stop_rx));
+    let stream = ReceiverStream::new(rx).map(|v| Ok(Event::default().data(v.to_string())));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Ein CLI-Lauf: liest stream-json Zeile für Zeile, schickt Text-Stücke an die Seite und speichert am Ende.
+/// Läuft weiter, auch wenn der Browser die Verbindung schließt (die Antwort landet dann trotzdem im Chat).
+async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, mut stop: oneshot::Receiver<()>) {
+    let id = chat.id.clone();
+    let model = chat.model.clone();
+
+    let mut args: Vec<String> = [
+        "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--model", &model,
+        "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "project",
+        "--system-prompt", &app.cfg.system_prompt,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(sid) = chat.session_id.as_deref().filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+        args.extend(["--resume".into(), sid.into()]);
+    }
+
+    let mut answer = String::new();
+    let mut error: Option<String> = None;
+    let mut session_id = chat.session_id.clone();
+    let mut stopped = false;
+    let mut cost: Option<f64> = None;
+
+    let spawned = claude::command(&app.cfg)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    match spawned {
+        Err(e) => error = Some(format!("Claude-CLI nicht startbar: {e}")),
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                drop(stdin);
+            }
+            let mut stderr = child.stderr.take().unwrap();
+            let err_task = tokio::spawn(async move {
+                let mut s = String::new();
+                let _ = stderr.read_to_string(&mut s).await;
+                s
+            });
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let timeout = tokio::time::sleep(Duration::from_secs(app.cfg.run_timeout_s));
+            tokio::pin!(timeout);
+            let mut got_result = false;
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break };
+                        let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+                        match ev["type"].as_str() {
+                            Some("system") => {
+                                if let Some(s) = ev["session_id"].as_str() { session_id = Some(s.into()); }
+                            }
+                            Some("stream_event") => {
+                                let d = &ev["event"]["delta"];
+                                if d["type"] == "text_delta" {
+                                    if let Some(t) = d["text"].as_str() {
+                                        answer.push_str(t);
+                                        push(&tx, json!({"t": "text", "d": t})).await;
+                                    }
+                                }
+                            }
+                            Some("result") => {
+                                got_result = true;
+                                if let Some(s) = ev["session_id"].as_str() { session_id = Some(s.into()); }
+                                cost = ev["total_cost_usd"].as_f64();
+                                if ev["is_error"].as_bool() == Some(true) {
+                                    error = Some(ev["result"].as_str().unwrap_or("Fehler der Claude-CLI").to_string());
+                                } else if answer.is_empty() {
+                                    answer = ev["result"].as_str().unwrap_or("").to_string();
+                                    push(&tx, json!({"t": "text", "d": answer})).await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = &mut stop => { stopped = true; let _ = child.start_kill(); break; }
+                    _ = &mut timeout => {
+                        error = Some(format!("Abgebrochen: länger als {} s", app.cfg.run_timeout_s));
+                        let _ = child.start_kill();
+                        break;
+                    }
+                }
+            }
+            let status = child.wait().await;
+            let err_text = err_task.await.unwrap_or_default();
+            if !got_result && !stopped && error.is_none() {
+                let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                let msg = err_text.trim();
+                error = Some(if msg.is_empty() { format!("Claude-CLI beendet ohne Antwort (Code {code})") } else { msg.chars().take(800).collect() });
+            }
+        }
+    }
+
+    // Session weg (z. B. Login gewechselt)? Dann beim nächsten Mal frisch starten.
+    if error.as_deref().is_some_and(|e| e.contains("No conversation found")) {
+        session_id = None;
+    }
+    chat.session_id = session_id;
+    if !answer.is_empty() || error.is_some() {
+        let mut text = answer.clone();
+        if stopped {
+            text.push_str("\n\n_(abgebrochen)_");
+        }
+        if let Some(e) = &error {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(e);
+        }
+        chat.messages.push(Message { role: "assistant".into(), text, ts: now(), model: Some(model), error: error.is_some() });
+    }
+    chat.updated = now();
+    // Titel/Modell könnten inzwischen umbenannt worden sein: die übernehmen
+    if let Some(cur) = app.store.get(&id) {
+        chat.title = cur.title;
+    } else {
+        app.runs.lock().unwrap().remove(&id);
+        return; // Chat wurde gelöscht
+    }
+    if let Err(e) = app.store.save(&chat) {
+        tracing::error!("Chat {id} nicht gespeichert: {e}");
+    }
+    app.runs.lock().unwrap().remove(&id);
+    push(&tx, json!({"t": "done", "ok": error.is_none(), "error": error, "stopped": stopped, "cost": cost})).await;
+}
+
+/// an die Seite schicken; ist der Browser weg, läuft der Lauf trotzdem zu Ende
+async fn push(tx: &mpsc::Sender<Value>, v: Value) {
+    let _ = tx.send(v).await;
+}
