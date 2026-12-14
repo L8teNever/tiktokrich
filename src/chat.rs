@@ -63,6 +63,11 @@ pub async fn get(State(app): State<App>, Path(id): Path<String>) -> Result<Json<
     let running = app.runs.lock().unwrap().contains_key(&id);
     let mut v = json!(chat);
     v["running"] = json!(running);
+    if running {
+        if let Some(p) = app.progress.lock().unwrap().get(&id) {
+            v["progress"] = p.clone();
+        }
+    }
     Ok(Json(v))
 }
 
@@ -174,6 +179,9 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
     let mut stopped = false;
     let mut cost: Option<f64> = None;
     let started = std::time::SystemTime::now();
+    let mut steps = 0u32;
+    let mut step = String::from("startet");
+    app.progress.lock().unwrap().insert(id.clone(), json!({"started": now(), "steps": 0, "step": step, "text": ""}));
 
     let dir = match files::prepare(&app.cfg, &id) {
         Ok(d) => d,
@@ -222,15 +230,33 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
                                     answer.push_str("\n\n");
                                     push(&tx, json!({"t": "text", "d": "\n\n"})).await;
                                 }
-                                if e["type"] == "content_block_start" && e["content_block"]["type"] == "tool_use" {
-                                    push(&tx, json!({"t": "tool", "name": e["content_block"]["name"]})).await;
-                                }
                                 let d = &e["delta"];
                                 if d["type"] == "text_delta" {
                                     if let Some(t) = d["text"].as_str() {
                                         answer.push_str(t);
                                         push(&tx, json!({"t": "text", "d": t})).await;
                                     }
+                                }
+                            }
+                            // fertige Assistent-Nachricht: Werkzeug-Aufrufe mit Details (Befehl, Datei, Skill)
+                            Some("assistant") => {
+                                for c in ev["message"]["content"].as_array().into_iter().flatten() {
+                                    if c["type"] != "tool_use" { continue; }
+                                    steps += 1;
+                                    let name = c["name"].as_str().unwrap_or("Werkzeug");
+                                    step = tool_info(name, &c["input"]);
+                                    push(&tx, json!({"t": "tool", "name": name, "info": step, "steps": steps})).await;
+                                }
+                                if let Some(p) = app.progress.lock().unwrap().get_mut(&id) {
+                                    p["steps"] = json!(steps);
+                                    p["step"] = json!(step);
+                                    p["text"] = json!(answer);
+                                }
+                            }
+                            Some("user") => {
+                                // Werkzeug fertig, Claude denkt weiter
+                                if let Some(p) = app.progress.lock().unwrap().get_mut(&id) {
+                                    p["step"] = json!(format!("{step} ✓"));
                                 }
                             }
                             Some("result") => {
@@ -293,13 +319,41 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
         chat.title = cur.title;
     } else {
         app.runs.lock().unwrap().remove(&id);
+        app.progress.lock().unwrap().remove(&id);
         return; // Chat wurde gelöscht
     }
     if let Err(e) = app.store.save(&chat) {
         tracing::error!("Chat {id} nicht gespeichert: {e}");
     }
     app.runs.lock().unwrap().remove(&id);
+    app.progress.lock().unwrap().remove(&id);
     push(&tx, json!({"t": "done", "ok": error.is_none(), "error": error, "stopped": stopped, "cost": cost})).await;
+}
+
+/// kurze Beschreibung eines Werkzeug-Aufrufs für die Fortschrittsanzeige
+fn tool_info(name: &str, input: &Value) -> String {
+    let s = |k: &str| input[k].as_str().unwrap_or("").trim().to_string();
+    let file = |k: &str| s(k).rsplit('/').next().unwrap_or("").to_string();
+    let (label, detail) = match name {
+        "Bash" => ("Shell", if s("description").is_empty() { s("command") } else { s("description") }),
+        "Read" => ("Liest", file("file_path")),
+        "Write" => ("Schreibt", file("file_path")),
+        "Edit" => ("Ändert", file("file_path")),
+        "Glob" | "Grep" => ("Sucht", s("pattern")),
+        "Skill" => ("Lädt Skill", s("skill")),
+        "TodoWrite" => (
+            "Plan",
+            input["todos"]
+                .as_array()
+                .and_then(|t| t.iter().find(|x| x["status"] == "in_progress"))
+                .and_then(|x| x["activeForm"].as_str().or(x["content"].as_str()))
+                .unwrap_or("")
+                .to_string(),
+        ),
+        other => (other, String::new()),
+    };
+    let detail: String = detail.lines().next().unwrap_or("").chars().take(90).collect();
+    if detail.is_empty() { label.to_string() } else { format!("{label}: {detail}") }
 }
 
 /// an die Seite schicken; ist der Browser weg, läuft der Lauf trotzdem zu Ende

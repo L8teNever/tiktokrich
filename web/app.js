@@ -187,13 +187,56 @@ async function openChat(id) {
 
 // Läuft noch eine Antwort (z. B. Seite neu geladen)? Dann nachschauen, bis sie fertig ist.
 async function waitForRun(id) {
-  while (state.current && state.current.id === id) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const chat = await api(`/chats/${id}`).catch(() => null);
-    if (!chat || chat.running) continue;
-    if (state.current && state.current.id === id) { state.current = chat; renderMessages(chat.messages); setRunning(false); }
-    return;
+  const box = $("messages");
+  const p0 = state.current.progress || {};
+  const out = document.createElement("div");
+  out.className = "msg assistant";
+  if (p0.text) out.innerHTML = markdown(p0.text);
+  box.appendChild(out);
+  const prog = progressEl(p0.started);
+  prog.set(p0.step, p0.steps);
+  box.appendChild(prog.el);
+  box.scrollTop = box.scrollHeight;
+  try {
+    while (state.current && state.current.id === id) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const chat = await api(`/chats/${id}`).catch(() => null);
+      if (!chat) continue;
+      if (chat.running) {
+        const p = chat.progress || {};
+        prog.set(p.step, p.steps);
+        if (p.text) out.innerHTML = markdown(p.text);
+        continue;
+      }
+      if (state.current && state.current.id === id) { state.current = chat; renderMessages(chat.messages); setRunning(false); }
+      return;
+    }
+  } finally {
+    prog.stop();
   }
+}
+
+// Fortschritt einer laufenden Antwort: Spinner, laufende Zeit, aktueller Schritt
+function progressEl(started) {
+  const t0 = started || Date.now();
+  const el = document.createElement("div");
+  el.className = "progress";
+  el.innerHTML = '<span class="spin"></span><div><div class="p-head">Claude arbeitet <span class="p-time">0:00</span>'
+    + '<span class="p-steps"></span></div><div class="p-step small muted"></div></div>';
+  const tick = () => {
+    const sec = Math.max(0, Math.floor((Date.now() - t0) / 1000));
+    el.querySelector(".p-time").textContent = `· ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  };
+  tick();
+  const timer = setInterval(tick, 1000);
+  return {
+    el,
+    set(step, steps) {
+      el.querySelector(".p-step").textContent = step && step !== "startet" ? step : "denkt nach …";
+      el.querySelector(".p-steps").textContent = steps ? ` · ${steps} ${steps === 1 ? "Schritt" : "Schritte"}` : "";
+    },
+    stop() { clearInterval(timer); el.remove(); },
+  };
 }
 
 $("new-chat").onclick = () => { newChatView(); $("app").classList.remove("menu-open"); };
@@ -359,9 +402,10 @@ $("composer").onsubmit = async (e) => {
   setRunning(true);
 
   let answer = "";
-  let tools = 0;
-  const status = document.createElement("div");
-  status.className = "meta tool";
+  const prog = progressEl(Date.now());
+  prog.set("", 0);
+  box.appendChild(prog.el);
+  box.scrollTop = box.scrollHeight;
   try {
     const res = await fetch(`/api/chats/${id}/messages`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, model }),
@@ -388,9 +432,7 @@ $("composer").onsubmit = async (e) => {
           if (media) out.appendChild(media);
           if (stick) box.scrollTop = box.scrollHeight;
         } else if (ev.t === "tool") {
-          tools++;
-          status.textContent = `⚙ ${TOOL_NAMES[ev.name] || ev.name} … (${tools} Schritte)`;
-          if (!status.parentNode) out.after(status);
+          prog.set(ev.info || TOOL_NAMES[ev.name] || ev.name, ev.steps);
           const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
           if (stick) box.scrollTop = box.scrollHeight;
         } else if (ev.t === "files") {
@@ -409,7 +451,7 @@ $("composer").onsubmit = async (e) => {
     out.textContent = "Fehler: " + err.message;
   } finally {
     out.classList.remove("cursor");
-    status.remove();
+    prog.stop();
     setRunning(false);
     if (state.current && state.current.id === id) {
       const chat = await api(`/chats/${id}`).catch(() => null);

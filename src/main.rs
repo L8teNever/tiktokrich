@@ -29,6 +29,8 @@ pub struct App {
     pub login: Arc<Mutex<Option<login::Session>>>,
     /// laufende Antworten je Chat: Sender zum Abbrechen
     pub runs: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    /// Fortschritt laufender Antworten (Start, Schritte, aktueller Schritt, Text bisher) – auch nach Neuladen sichtbar
+    pub progress: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub models: Arc<tokio::sync::Mutex<claude::ModelCache>>,
 }
 
@@ -44,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
         cfg: Arc::new(cfg),
         login: Default::default(),
         runs: Default::default(),
+        progress: Default::default(),
         models: Default::default(),
     };
 
