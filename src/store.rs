@@ -48,6 +48,8 @@ pub struct ChatInfo {
     model: String,
     account: u8,
     updated: u64,
+    /// noch keine Nachricht: so ein Chat wird für „Neuer Chat“ wiederverwendet
+    empty: bool,
 }
 
 pub fn now() -> u64 {
@@ -98,7 +100,7 @@ impl Store {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
-            .map(|c| ChatInfo { id: c.id, title: c.title, model: c.model, account: c.account, updated: c.updated })
+            .map(|c| ChatInfo { id: c.id, title: c.title, model: c.model, account: c.account, updated: c.updated, empty: c.messages.is_empty() })
             .collect();
         out.sort_by(|a, b| b.updated.cmp(&a.updated));
         out

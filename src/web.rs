@@ -32,6 +32,8 @@ fn asset(kind: &'static str, body: &'static str) -> axum::response::Response {
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/", get(|| async { asset("text/html; charset=utf-8", PAGE.as_str()) }))
+        // jeder Chat hat eine eigene Adresse: /c/<id> – die Seite liest sie selbst aus
+        .route("/c/{id}", get(|| async { asset("text/html; charset=utf-8", PAGE.as_str()) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", CSS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", JS) }))
 }

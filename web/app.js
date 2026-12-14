@@ -27,8 +27,23 @@ async function boot() {
   if (!state.accounts.some((a) => a.loggedIn)) return openLogin(1);
   show("app");
   await Promise.all([loadModels(), loadChats()]);
-  if (state.chats[0]) openChat(state.chats[0].id); else newChatView();
+  await openFromUrl();
 }
+
+// ---------- Adressen: / (neuester Chat) und /c/<id> (ein bestimmter Chat) ----------
+function urlChatId() {
+  const m = location.pathname.match(/^\/c\/([\w-]+)\/?$/);
+  return m ? m[1] : null;
+}
+
+async function openFromUrl() {
+  const id = urlChatId();
+  if (id && (await openChat(id, "replace").catch(() => false))) return;
+  if (state.chats[0]) return openChat(state.chats[0].id, "replace");
+  await newChat("replace");
+}
+
+window.addEventListener("popstate", () => { if ($("app").classList.contains("hidden")) return; openFromUrl(); });
 
 $("lock-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -301,29 +316,38 @@ function renderChatList() {
       e.stopPropagation();
       if (!confirm(`„${c.title}“ löschen?`)) return;
       await api(`/chats/${c.id}`, { method: "DELETE" });
-      if (state.current && state.current.id === c.id) newChatView();
-      loadChats();
+      await loadChats();
+      if (state.current && state.current.id === c.id) {
+        if (state.chats[0]) openChat(state.chats[0].id, "push"); else newChat();
+      }
     };
     el.append(span, del);
-    el.onclick = () => { openChat(c.id); $("app").classList.remove("menu-open"); };
+    el.onclick = () => { openChat(c.id, "push"); $("app").classList.remove("menu-open"); };
     nav.appendChild(el);
   }
 }
 
-function newChatView() {
-  state.current = null;
-  setRunning(false); // ein laufender Chat im Hintergrund darf einen neuen nicht blockieren
-  $("chat-title").textContent = "Neuer Chat";
-  renderModels(localStorage.getItem("model") || state.defaultModel);
-  renderAccountSelect(null);
-  renderMessages([]);
-  renderChatList();
-  $("input").focus();
+// „Neuer Chat“ legt sofort einen Chat an (mit eigener Adresse); ein leerer vorhandener wird wiederverwendet
+async function newChat(nav) {
+  const empty = state.chats.find((c) => c.empty);
+  if (empty) return openChat(empty.id, nav || "push");
+  const accSel = $("account");
+  const account = accSel.classList.contains("hidden") ? undefined : Number(accSel.value);
+  const model = localStorage.getItem("model") || state.defaultModel;
+  const chat = await api("/chats", { method: "POST", body: { model, account } });
+  await loadChats();
+  return openChat(chat.id, nav || "push");
 }
 
-async function openChat(id) {
+// nav: "push" = neuer Verlaufseintrag, "replace" = Adresse ersetzen, sonst (Zurück-Taste) nichts ändern
+async function openChat(id, nav) {
+  const seq = (state.openSeq = (state.openSeq || 0) + 1);
   const chat = await api(`/chats/${id}`);
+  if (seq !== state.openSeq) return true; // inzwischen wurde ein anderer Chat geöffnet
   state.current = chat;
+  const url = `/c/${id}`;
+  if (location.pathname !== url) history[nav === "replace" ? "replaceState" : "pushState"](null, "", url);
+  document.title = `${chat.title} · tiktokrich`;
   $("chat-title").textContent = chat.title;
   renderModels(chat.model);
   renderAccountSelect(chat);
@@ -331,6 +355,8 @@ async function openChat(id) {
   renderChatList();
   setRunning(chat.running);
   if (chat.running) waitForRun(id);
+  $("input").focus();
+  return true;
 }
 
 // Läuft noch eine Antwort (z. B. Seite neu geladen)? Dann nachschauen, bis sie fertig ist.
@@ -387,7 +413,7 @@ function progressEl(started) {
   };
 }
 
-$("new-chat").onclick = () => { newChatView(); $("app").classList.remove("menu-open"); };
+$("new-chat").onclick = () => { newChat(); $("app").classList.remove("menu-open"); };
 $("menu").onclick = () => $("app").classList.toggle("menu-open");
 $("backdrop").onclick = () => $("app").classList.remove("menu-open");
 
@@ -539,6 +565,8 @@ $("composer").onsubmit = async (e) => {
     state.current.messages = [];
   }
   const id = state.current.id;
+  const info = state.chats.find((c) => c.id === id);
+  if (info) info.empty = false; // läuft schon: „Neuer Chat“ legt einen frischen an
   $("input").value = ""; autosize();
   const box = $("messages");
   if (!state.current.messages.length) box.innerHTML = "";
@@ -605,7 +633,7 @@ $("composer").onsubmit = async (e) => {
     if (state.current && state.current.id === id) setRunning(false);
     if (state.current && state.current.id === id) {
       const chat = await api(`/chats/${id}`).catch(() => null);
-      if (chat) { state.current = chat; $("chat-title").textContent = chat.title; }
+      if (chat) { state.current = chat; $("chat-title").textContent = chat.title; document.title = `${chat.title} · tiktokrich`; }
     }
     renderAccountSelect();
     loadChats();
