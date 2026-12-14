@@ -40,7 +40,7 @@ impl Config {
             run_timeout_s: var("RUN_TIMEOUT_S").and_then(|p| p.parse().ok()).unwrap_or(1800),
             skills_dir: var("SKILLS_DIR").map(PathBuf::from).filter(|p| p.join("skills").is_dir()),
         };
-        for d in [cfg.claude_dir(1), cfg.claude_dir(2), cfg.work_dir(), cfg.data_dir.join("chats")] {
+        for d in [cfg.claude_dir(1), cfg.claude_dir(2), cfg.work_dir(), cfg.data_dir.join("chats"), cfg.runs_dir()] {
             std::fs::create_dir_all(d)?;
         }
         Ok(cfg)
@@ -63,6 +63,11 @@ impl Config {
     }
 
     /// Token aus `claude setup-token` (Alternative zum Browser-Login)
+    /// Marker laufender Antworten: bleibt ein Marker nach einem Neustart liegen, wurde der Lauf unterbrochen
+    pub fn runs_dir(&self) -> PathBuf {
+        self.data_dir.join("runs")
+    }
+
     /// ElevenLabs-API-Key (über die Seite gespeichert)
     pub fn eleven_file(&self) -> PathBuf {
         self.data_dir.join("elevenlabs_key")

@@ -158,15 +158,19 @@ pub async fn send(
     }
 
     let (tx, rx) = mpsc::channel::<Value>(512);
-    tokio::spawn(run(app, chat, text, tx, stop_rx));
+    tokio::spawn(run(app, chat, text, tx, stop_rx, None));
     let stream = ReceiverStream::new(rx).map(|v| Ok(Event::default().data(v.to_string())));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 /// Ein CLI-Lauf: liest stream-json Zeile für Zeile, schickt Text-Stücke an die Seite und speichert am Ende.
 /// Läuft weiter, auch wenn der Browser die Verbindung schließt (die Antwort landet dann trotzdem im Chat).
-async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, mut stop: oneshot::Receiver<()>) {
+async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, mut stop: oneshot::Receiver<()>, resumed: Option<u64>) {
     let id = chat.id.clone();
+    let marker = app.cfg.runs_dir().join(format!("{id}.json"));
+    if resumed.is_none() {
+        let _ = std::fs::write(&marker, json!({"prompt": prompt, "started": now()}).to_string());
+    }
     let model = chat.model.clone();
 
     let mut args: Vec<String> = [
@@ -189,10 +193,13 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
     let mut session_id = chat.session_id.clone();
     let mut stopped = false;
     let mut cost: Option<f64> = None;
-    let started = std::time::SystemTime::now();
+    let started = match resumed {
+        Some(ms) => std::time::UNIX_EPOCH + Duration::from_millis(ms),
+        None => std::time::SystemTime::now(),
+    };
     let mut steps = 0u32;
-    let mut step = String::from("startet");
-    app.progress.lock().unwrap().insert(id.clone(), json!({"started": now(), "steps": 0, "step": step, "text": ""}));
+    let mut step = String::from(if resumed.is_some() { "setzt nach dem Update fort" } else { "startet" });
+    app.progress.lock().unwrap().insert(id.clone(), json!({"started": resumed.unwrap_or_else(now), "steps": 0, "step": step, "text": ""}));
 
     let dir = match files::prepare(&app.cfg, &id) {
         Ok(d) => d,
@@ -232,7 +239,14 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
                         let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
                         match ev["type"].as_str() {
                             Some("system") => {
-                                if let Some(s) = ev["session_id"].as_str() { session_id = Some(s.into()); }
+                                if let Some(s) = ev["session_id"].as_str() {
+                                    session_id = Some(s.into());
+                                    // gleich merken: nach einem Neustart kann der Lauf damit fortgesetzt werden
+                                    if chat.session_id != session_id {
+                                        chat.session_id = session_id.clone();
+                                        let _ = app.store.save(&chat);
+                                    }
+                                }
                             }
                             Some("stream_event") => {
                                 let e = &ev["event"];
@@ -272,7 +286,14 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
                             }
                             Some("result") => {
                                 got_result = true;
-                                if let Some(s) = ev["session_id"].as_str() { session_id = Some(s.into()); }
+                                if let Some(s) = ev["session_id"].as_str() {
+                                    session_id = Some(s.into());
+                                    // gleich merken: nach einem Neustart kann der Lauf damit fortgesetzt werden
+                                    if chat.session_id != session_id {
+                                        chat.session_id = session_id.clone();
+                                        let _ = app.store.save(&chat);
+                                    }
+                                }
                                 cost = ev["total_cost_usd"].as_f64();
                                 if ev["is_error"].as_bool() == Some(true) {
                                     error = Some(ev["result"].as_str().unwrap_or("Fehler der Claude-CLI").to_string());
@@ -331,6 +352,7 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
     } else {
         app.runs.lock().unwrap().remove(&id);
         app.progress.lock().unwrap().remove(&id);
+        let _ = std::fs::remove_file(&marker);
         return; // Chat wurde gelöscht
     }
     if let Err(e) = app.store.save(&chat) {
@@ -338,6 +360,7 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
     }
     app.runs.lock().unwrap().remove(&id);
     app.progress.lock().unwrap().remove(&id);
+    let _ = std::fs::remove_file(&marker);
     push(&tx, json!({"t": "done", "ok": error.is_none(), "error": error, "stopped": stopped, "cost": cost})).await;
 }
 
@@ -370,4 +393,32 @@ fn tool_info(name: &str, input: &Value) -> String {
 /// an die Seite schicken; ist der Browser weg, läuft der Lauf trotzdem zu Ende
 async fn push(tx: &mpsc::Sender<Value>, v: Value) {
     let _ = tx.send(v).await;
+}
+
+/// Nach einem Neustart (z. B. Update): unterbrochene Antworten dort fortsetzen, wo sie aufgehört haben
+pub fn resume_interrupted(app: &App) {
+    let Ok(dir) = std::fs::read_dir(app.cfg.runs_dir()) else { return };
+    for e in dir.flatten() {
+        let path = e.path();
+        let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let marker: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let Some(chat) = app.store.get(&id) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let (stop_tx, stop_rx) = oneshot::channel();
+        app.runs.lock().unwrap().insert(id.clone(), stop_tx);
+        // mit Session: weitermachen; ohne (Neustart ganz am Anfang): die ursprüngliche Anfrage nochmal
+        let prompt = if chat.session_id.is_some() {
+            "Der Server wurde neu gestartet (Update) und hat deine Arbeit unterbrochen. Mach genau da weiter, wo du aufgehört hast, \
+             und führe die Aufgabe zu Ende. Schon fertige Dateien im Ordner kannst du weiterverwenden."
+                .to_string()
+        } else {
+            marker["prompt"].as_str().unwrap_or("Mach weiter.").to_string()
+        };
+        let started = marker["started"].as_u64().unwrap_or_else(now);
+        tracing::info!("Setze unterbrochenen Lauf fort: Chat {id}");
+        let (tx, _rx) = mpsc::channel::<Value>(512);
+        tokio::spawn(run(app.clone(), chat, prompt, tx, stop_rx, Some(started)));
+    }
 }

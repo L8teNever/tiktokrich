@@ -53,6 +53,8 @@ async fn main() -> anyhow::Result<()> {
         usage: Default::default(),
     };
 
+    chat::resume_interrupted(&app);
+
     let api = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/session", get(auth::session).post(auth::unlock))
