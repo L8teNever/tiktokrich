@@ -312,6 +312,7 @@ function renderChatList() {
 
 function newChatView() {
   state.current = null;
+  setRunning(false); // ein laufender Chat im Hintergrund darf einen neuen nicht blockieren
   $("chat-title").textContent = "Neuer Chat";
   renderModels(localStorage.getItem("model") || state.defaultModel);
   renderAccountSelect(null);
@@ -601,7 +602,7 @@ $("composer").onsubmit = async (e) => {
   } finally {
     out.classList.remove("cursor");
     prog.stop();
-    setRunning(false);
+    if (state.current && state.current.id === id) setRunning(false);
     if (state.current && state.current.id === id) {
       const chat = await api(`/chats/${id}`).catch(() => null);
       if (chat) { state.current = chat; $("chat-title").textContent = chat.title; }
