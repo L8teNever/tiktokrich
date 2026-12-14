@@ -27,11 +27,23 @@ pub fn command(cfg: &Config, acc: u8) -> Command {
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1")
         .env_remove("ANTHROPIC_API_KEY")
         .kill_on_drop(true);
+    if let Some(k) = eleven_key(cfg) {
+        c.env("ELEVENLABS_API_KEY", k);
+    }
     match pasted_token(cfg, acc) {
         Some(t) => c.env("CLAUDE_CODE_OAUTH_TOKEN", t),
         None => c.env_remove("CLAUDE_CODE_OAUTH_TOKEN"),
     };
     c
+}
+
+/// ElevenLabs-Key: Datei vom Volume, sonst Umgebungsvariable
+pub fn eleven_key(cfg: &Config) -> Option<String> {
+    std::fs::read_to_string(cfg.eleven_file())
+        .ok()
+        .or_else(|| std::env::var("ELEVENLABS_API_KEY").ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 fn pasted_token(cfg: &Config, acc: u8) -> Option<String> {
@@ -254,4 +266,64 @@ async fn fetch_models(cfg: &Config) -> Option<Vec<Model>> {
         })
         .collect();
     (!models.is_empty()).then_some(models)
+}
+
+#[derive(Deserialize)]
+pub struct ElevenBody {
+    key: String,
+}
+
+/// Status des ElevenLabs-Abos: verbunden? Zeichen genutzt/Limit, Tarif
+pub async fn eleven_status(State(app): State<App>) -> Json<Value> {
+    let Some(key) = eleven_key(&app.cfg) else { return Json(json!({"connected": false})) };
+    let r = reqwest::Client::new()
+        .get("https://api.elevenlabs.io/v1/user/subscription")
+        .header("xi-api-key", key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await;
+    match r {
+        Ok(r) if r.status().is_success() => {
+            let v: Value = r.json().await.unwrap_or_default();
+            Json(json!({
+                "connected": true,
+                "tier": v["tier"],
+                "used": v["character_count"],
+                "limit": v["character_limit"],
+                "resets_at": v["next_character_count_reset_unix"],
+            }))
+        }
+        Ok(r) => Json(json!({"connected": true, "error": format!("ElevenLabs: HTTP {} – Key prüfen", r.status().as_u16())})),
+        Err(_) => Json(json!({"connected": true, "error": "ElevenLabs nicht erreichbar"})),
+    }
+}
+
+pub async fn eleven_set(State(app): State<App>, Json(body): Json<ElevenBody>) -> ApiResult {
+    let k = body.key.trim();
+    if k.len() < 20 || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err((StatusCode::BAD_REQUEST, "Das sieht nicht nach einem ElevenLabs-Key aus".into()));
+    }
+    let ok = reqwest::Client::new()
+        .get("https://api.elevenlabs.io/v1/user")
+        .header("xi-api-key", k)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map(|r| r.status().as_u16());
+    // 401 = Key falsch; 403/Rechte-Fehler (eingeschränkter Key ohne user_read) lassen wir durch
+    if matches!(ok, Ok(401)) {
+        return Err((StatusCode::BAD_REQUEST, "ElevenLabs lehnt den Key ab (401)".into()));
+    }
+    std::fs::write(app.cfg.eleven_file(), k).map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(app.cfg.eleven_file(), std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn eleven_delete(State(app): State<App>) -> Json<Value> {
+    let _ = std::fs::remove_file(app.cfg.eleven_file());
+    Json(json!({"ok": true}))
 }

@@ -58,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/session", get(auth::session).post(auth::unlock))
         .route("/auth/status", get(claude::status))
         .route("/accounts", get(claude::accounts))
+        .route("/elevenlabs", get(claude::eleven_status).post(claude::eleven_set).delete(claude::eleven_delete))
         .route("/auth/login", get(login::state).post(login::start).delete(login::cancel))
         .route("/auth/login/input", post(login::input))
         .route("/auth/token", post(claude::set_token))

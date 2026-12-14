@@ -115,9 +115,50 @@ $("login-back").onclick = async () => {
 
 // ---------- Konten & Limits ----------
 async function loadAccounts() {
-  const r = await api("/accounts").catch(() => ({ accounts: [] }));
+  const [r, el] = await Promise.all([api("/accounts").catch(() => ({ accounts: [] })), api("/elevenlabs").catch(() => ({ connected: false }))]);
   state.accounts = r.accounts;
   renderAccounts();
+  renderEleven(el);
+}
+
+// ElevenLabs: Sprecherstimmen per API (Key wird auf dem Server gespeichert)
+function renderEleven(e) {
+  const box = $("eleven");
+  box.innerHTML = "";
+  if (!e.connected) {
+    const d = document.createElement("details");
+    d.innerHTML = '<summary class="small muted">ElevenLabs-Stimmen verbinden</summary>'
+      + '<form class="row"><input placeholder="API-Key (sk_…)" autocomplete="off" required><button>OK</button></form><div class="small error"></div>';
+    d.querySelector("form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try { await api("/elevenlabs", { method: "POST", body: { key: d.querySelector("input").value } }); loadAccounts(); }
+      catch (err) { d.querySelector(".error").textContent = err.message; }
+    };
+    box.appendChild(d);
+    return;
+  }
+  const head = document.createElement("div");
+  head.className = "acc-head";
+  const name = document.createElement("div");
+  name.className = "small";
+  name.textContent = "ElevenLabs" + (e.tier ? ` (${e.tier})` : "");
+  const out = document.createElement("button");
+  out.className = "link small"; out.textContent = "Trennen";
+  out.onclick = async () => { if (confirm("ElevenLabs-Key entfernen?")) { await api("/elevenlabs", { method: "DELETE" }); loadAccounts(); } };
+  head.append(name, out);
+  box.appendChild(head);
+  if (e.limit) {
+    const pct = Math.max(0, Math.min(100, Math.round((e.used / e.limit) * 100)));
+    const row = document.createElement("div");
+    row.className = "usage";
+    row.innerHTML = '<div class="u-line small"><span>Zeichen</span><b></b></div><div class="bar"><i></i></div>';
+    row.querySelector("b").textContent = `${e.used.toLocaleString("de")} / ${e.limit.toLocaleString("de")}`;
+    const fill = row.querySelector("i");
+    fill.style.width = pct + "%";
+    fill.className = pct >= 90 ? "hi" : pct >= 70 ? "mid" : "";
+    box.appendChild(row);
+  }
+  if (e.error) { const x = document.createElement("div"); x.className = "small muted"; x.textContent = e.error; box.appendChild(x); }
 }
 
 function resetIn(iso) {

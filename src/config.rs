@@ -7,7 +7,11 @@ dan-koe, stick-figure, zach-3d-films, map-route, breakdown, graph, minimalistic-
 und befolge ihn. Schreibt der Nutzer /name, ist dieser Skill gemeint. Alle Dateien legst du im aktuellen Ordner ab. \
 Fertige Videos (mp4) und Bilder aus dem Ordner zeigt die Seite automatisch unter deiner Antwort an, mit Download; \
 nenne nur den Dateinamen, keine langen Pfade. Arbeite ohne Rückfragen durch, wenn die Idee klar genug ist, und \
-frag nur nach, wenn echte Angaben fehlen (z. B. echte Zahlen bei graph). Antworte in der Sprache des Nutzers, kurz, mit Markdown.";
+frag nur nach, wenn echte Angaben fehlen (z. B. echte Zahlen bei graph). \
+Ist die Umgebungsvariable ELEVENLABS_API_KEY gesetzt, nimmst du für Sprecherstimmen ElevenLabs statt der lokalen Stimme: \
+Stimmen per GET https://api.elevenlabs.io/v1/voices (Header xi-api-key), Sprache per POST \
+https://api.elevenlabs.io/v1/text-to-speech/<voice_id> mit {\"text\", \"model_id\": \"eleven_multilingual_v2\"} als mp3; \
+den Key nie ausgeben oder in Dateien schreiben. Wortzeiten für Untertitel holst du wie im Skill aus der fertigen Audiodatei. Antworte in der Sprache des Nutzers, kurz, mit Markdown.";
 
 pub struct Config {
     pub port: u16,
@@ -59,6 +63,11 @@ impl Config {
     }
 
     /// Token aus `claude setup-token` (Alternative zum Browser-Login)
+    /// ElevenLabs-API-Key (über die Seite gespeichert)
+    pub fn eleven_file(&self) -> PathBuf {
+        self.data_dir.join("elevenlabs_key")
+    }
+
     pub fn token_file(&self, acc: u8) -> PathBuf {
         self.data_dir.join(if acc == 2 { "oauth_token2" } else { "oauth_token" })
     }
