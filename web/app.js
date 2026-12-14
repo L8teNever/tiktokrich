@@ -205,7 +205,15 @@ function renderMessages(msgs) {
   const box = $("messages");
   box.innerHTML = "";
   if (!msgs.length) {
-    box.innerHTML = '<div class="empty"><div class="logo">✳</div><p>Worüber willst du reden?</p></div>';
+    box.innerHTML = '<div class="empty"><div class="logo">✳</div><p>Welches Video soll es werden?</p><div class="styles"></div>'
+      + '<p class="small muted">Stil antippen, Idee dazuschreiben, abschicken. Das fertige Video erscheint hier im Chat.</p></div>';
+    const wrap = box.querySelector(".styles");
+    for (const [name, label] of STYLES) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "chip"; b.textContent = label; b.title = "/" + name;
+      b.onclick = () => { const t = $("input"); t.value = `/${name} ` + t.value.replace(/^\/\S+\s*/, ""); t.focus(); autosize(); };
+      wrap.appendChild(b);
+    }
     return;
   }
   for (const m of msgs) box.appendChild(messageEl(m));
@@ -217,7 +225,39 @@ function messageEl(m) {
   el.className = `msg ${m.role}` + (m.error ? " error" : "");
   if (m.role === "user") el.textContent = m.text;
   else el.innerHTML = markdown(m.text);
+  if (m.files && m.files.length && state.current) el.appendChild(mediaEl(state.current.id, m.files));
   return el;
+}
+
+// Videos/Bilder, die Claude erzeugt hat: direkt ansehen + herunterladen
+function mediaEl(chatId, files) {
+  const box = document.createElement("div");
+  box.className = "media";
+  // Kontaktbögen (*.sheet.jpg) nach hinten, Videos zuerst
+  const rank = (f) => (/\.(mp4|webm|mov)$/i.test(f) ? 0 : /\.sheet\./i.test(f) ? 2 : 1);
+  for (const f of [...files].sort((a, b) => rank(a) - rank(b))) {
+    const url = `/api/chats/${chatId}/files/${f.split("/").map(encodeURIComponent).join("/")}`;
+    const item = document.createElement("figure");
+    let view;
+    if (/\.(mp4|webm|mov)$/i.test(f)) {
+      view = document.createElement("video");
+      view.controls = true; view.playsInline = true; view.preload = "metadata"; view.loop = true;
+    } else if (/\.(mp3|wav|m4a)$/i.test(f)) {
+      view = document.createElement("audio"); view.controls = true; view.preload = "none";
+    } else {
+      view = document.createElement("img"); view.loading = "lazy"; view.alt = f;
+      view.onclick = () => window.open(url, "_blank");
+    }
+    view.src = url;
+    const cap = document.createElement("figcaption");
+    const name = document.createElement("span"); name.textContent = f;
+    const dl = document.createElement("a");
+    dl.href = url + "?dl=1"; dl.textContent = "⬇ Herunterladen"; dl.setAttribute("download", f.split("/").pop());
+    cap.append(name, dl);
+    item.append(view, cap);
+    box.appendChild(item);
+  }
+  return box;
 }
 
 function setRunning(on) {
@@ -259,6 +299,9 @@ $("composer").onsubmit = async (e) => {
   setRunning(true);
 
   let answer = "";
+  let tools = 0;
+  const status = document.createElement("div");
+  status.className = "meta tool";
   try {
     const res = await fetch(`/api/chats/${id}/messages`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, model }),
@@ -280,11 +323,24 @@ $("composer").onsubmit = async (e) => {
         if (ev.t === "text") {
           answer += ev.d;
           const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+          const media = out.querySelector(".media");
           out.innerHTML = markdown(answer);
+          if (media) out.appendChild(media);
           if (stick) box.scrollTop = box.scrollHeight;
+        } else if (ev.t === "tool") {
+          tools++;
+          status.textContent = `⚙ ${TOOL_NAMES[ev.name] || ev.name} … (${tools} Schritte)`;
+          if (!status.parentNode) out.after(status);
+          const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+          if (stick) box.scrollTop = box.scrollHeight;
+        } else if (ev.t === "files") {
+          out.appendChild(mediaEl(id, ev.d));
+          box.scrollTop = box.scrollHeight;
         } else if (ev.t === "done") {
+          const media = out.querySelector(".media");
           if (ev.error) { out.classList.add("error"); out.innerHTML = markdown((answer ? answer + "\n\n" : "") + ev.error); }
           if (ev.stopped) out.innerHTML = markdown(answer + "\n\n_(abgebrochen)_");
+          if (media && !out.contains(media)) out.appendChild(media);
         }
       }
     }
@@ -293,6 +349,7 @@ $("composer").onsubmit = async (e) => {
     out.textContent = "Fehler: " + err.message;
   } finally {
     out.classList.remove("cursor");
+    status.remove();
     setRunning(false);
     if (state.current && state.current.id === id) {
       const chat = await api(`/chats/${id}`).catch(() => null);
@@ -301,6 +358,14 @@ $("composer").onsubmit = async (e) => {
     loadChats();
   }
 };
+
+const STYLES = [
+  ["ps2", "PS2-Game"], ["sims", "Sims"], ["roblox", "Roblox"], ["minecraft", "Minecraft"], ["low-poly", "Low-Poly"],
+  ["anthropic", "Launch-Film"], ["vox", "Vox-Collage"], ["kurzgesagt", "Kurzgesagt"], ["dan-koe", "Line-Art"],
+  ["stick-figure", "Strichmännchen + Stimme"], ["zach-3d-films", "3D-Erklärfilm + Stimme"], ["map-route", "Karten-Route"],
+  ["breakdown", "Explosionsansicht"], ["graph", "Graph"], ["minimalistic-graphics", "Minimal"],
+];
+const TOOL_NAMES = { Bash: "Shell", Read: "liest", Write: "schreibt", Edit: "ändert", Glob: "sucht Dateien", Grep: "sucht", Skill: "lädt Skill", TodoWrite: "plant" };
 
 // ---------- Mini-Markdown (sicher: erst escapen, dann formatieren) ----------
 function esc(s) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }

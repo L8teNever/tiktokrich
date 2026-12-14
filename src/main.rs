@@ -7,6 +7,7 @@ mod auth;
 mod chat;
 mod claude;
 mod config;
+mod files;
 mod login;
 mod store;
 mod web;
@@ -58,7 +59,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/chats", get(chat::list).post(chat::create))
         .route("/chats/{id}", get(chat::get).patch(chat::rename).delete(chat::delete))
         .route("/chats/{id}/messages", post(chat::send))
-        .route("/chats/{id}/stop", post(chat::stop));
+        .route("/chats/{id}/stop", post(chat::stop))
+        .route("/chats/{id}/files/{*path}", get(files::serve));
 
     let router = Router::new()
         .nest("/api", api)

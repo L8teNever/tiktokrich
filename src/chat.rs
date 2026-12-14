@@ -1,5 +1,6 @@
 //! Chatten: pro Nachricht startet `claude -p --output-format stream-json` (Abo-Login, kein API-Key).
-//! Ohne Tools, ohne MCPs, mit kurzem System-Prompt – das spart Tokens. Der Verlauf läuft über
+//! Jeder Chat hat einen eigenen Ordner mit den Animation-Skills; Claude darf dort Shell und Dateien
+//! nutzen (Videos rendern), aber keine MCPs und keine fremden Einstellungen. Der Verlauf läuft über
 //! `--resume <session_id>`, die CLI muss also nicht jedes Mal den ganzen Chat geschickt bekommen.
 //! Die Antwort kommt als Server-Sent-Events Stück für Stück an die Seite.
 
@@ -20,7 +21,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::store::{now, Chat, Message};
-use crate::{claude, App};
+use crate::{claude, files, App};
 
 type ApiErr = (StatusCode, String);
 
@@ -87,7 +88,11 @@ pub async fn delete(State(app): State<App>, Path(id): Path<String>) -> Json<Valu
     if let Some(stop) = app.runs.lock().unwrap().remove(&id) {
         let _ = stop.send(());
     }
-    Json(json!({"ok": app.store.delete(&id)}))
+    let ok = app.store.delete(&id);
+    if ok {
+        let _ = std::fs::remove_dir_all(app.cfg.chat_dir(&id));
+    }
+    Json(json!({"ok": ok}))
 }
 
 pub async fn stop(State(app): State<App>, Path(id): Path<String>) -> Json<Value> {
@@ -129,7 +134,7 @@ pub async fn send(
         let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
         chat.title = if title.is_empty() { "Neuer Chat".into() } else { title };
     }
-    chat.messages.push(Message { role: "user".into(), text: text.clone(), ts: now(), model: None, error: false });
+    chat.messages.push(Message { role: "user".into(), text: text.clone(), ts: now(), model: None, error: false, files: vec![] });
     chat.updated = now();
     if let Err(e) = app.store.save(&chat) {
         app.runs.lock().unwrap().remove(&id);
@@ -151,7 +156,9 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
     let mut args: Vec<String> = [
         "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--model", &model,
-        "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "project",
+        "--tools", "Bash,Read,Write,Edit,Glob,Grep,Skill,TodoWrite",
+        "--permission-mode", "bypassPermissions",
+        "--strict-mcp-config", "--setting-sources", "project",
         "--system-prompt", &app.cfg.system_prompt,
     ]
     .iter()
@@ -166,8 +173,17 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
     let mut session_id = chat.session_id.clone();
     let mut stopped = false;
     let mut cost: Option<f64> = None;
+    let started = std::time::SystemTime::now();
 
+    let dir = match files::prepare(&app.cfg, &id) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("Chat-Ordner {id}: {e}");
+            app.cfg.work_dir()
+        }
+    };
     let spawned = claude::command(&app.cfg)
+        .current_dir(&dir)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -200,7 +216,16 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
                                 if let Some(s) = ev["session_id"].as_str() { session_id = Some(s.into()); }
                             }
                             Some("stream_event") => {
-                                let d = &ev["event"]["delta"];
+                                let e = &ev["event"];
+                                // neue Runde nach einem Werkzeug: Absatz, damit der Text nicht zusammenklebt
+                                if e["type"] == "message_start" && !answer.is_empty() && !answer.ends_with("\n\n") {
+                                    answer.push_str("\n\n");
+                                    push(&tx, json!({"t": "text", "d": "\n\n"})).await;
+                                }
+                                if e["type"] == "content_block_start" && e["content_block"]["type"] == "tool_use" {
+                                    push(&tx, json!({"t": "tool", "name": e["content_block"]["name"]})).await;
+                                }
+                                let d = &e["delta"];
                                 if d["type"] == "text_delta" {
                                     if let Some(t) = d["text"].as_str() {
                                         answer.push_str(t);
@@ -214,7 +239,7 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
                                 cost = ev["total_cost_usd"].as_f64();
                                 if ev["is_error"].as_bool() == Some(true) {
                                     error = Some(ev["result"].as_str().unwrap_or("Fehler der Claude-CLI").to_string());
-                                } else if answer.is_empty() {
+                                } else if answer.trim().is_empty() {
                                     answer = ev["result"].as_str().unwrap_or("").to_string();
                                     push(&tx, json!({"t": "text", "d": answer})).await;
                                 }
@@ -245,7 +270,11 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
         session_id = None;
     }
     chat.session_id = session_id;
-    if !answer.is_empty() || error.is_some() {
+    let new_files = files::changed_since(&dir, started);
+    if !new_files.is_empty() {
+        push(&tx, json!({"t": "files", "d": new_files})).await;
+    }
+    if !answer.is_empty() || error.is_some() || !new_files.is_empty() {
         let mut text = answer.clone();
         if stopped {
             text.push_str("\n\n_(abgebrochen)_");
@@ -256,7 +285,7 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
             }
             text.push_str(e);
         }
-        chat.messages.push(Message { role: "assistant".into(), text, ts: now(), model: Some(model), error: error.is_some() });
+        chat.messages.push(Message { role: "assistant".into(), text, ts: now(), model: Some(model), error: error.is_some(), files: new_files });
     }
     chat.updated = now();
     // Titel/Modell könnten inzwischen umbenannt worden sein: die übernehmen

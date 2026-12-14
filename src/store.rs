@@ -16,6 +16,9 @@ pub struct Message {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error: bool,
+    /// Dateien, die Claude in diesem Lauf erzeugt hat (Videos, Bilder …), relativ zum Chat-Ordner
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
