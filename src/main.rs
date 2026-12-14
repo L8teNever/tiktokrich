@@ -32,6 +32,8 @@ pub struct App {
     /// Fortschritt laufender Antworten (Start, Schritte, aktueller Schritt, Text bisher) – auch nach Neuladen sichtbar
     pub progress: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub models: Arc<tokio::sync::Mutex<claude::ModelCache>>,
+    /// Limits je Konto (60 s Cache)
+    pub usage: Arc<tokio::sync::Mutex<HashMap<u8, (std::time::Instant, serde_json::Value)>>>,
 }
 
 #[tokio::main]
@@ -48,12 +50,14 @@ async fn main() -> anyhow::Result<()> {
         runs: Default::default(),
         progress: Default::default(),
         models: Default::default(),
+        usage: Default::default(),
     };
 
     let api = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/session", get(auth::session).post(auth::unlock))
         .route("/auth/status", get(claude::status))
+        .route("/accounts", get(claude::accounts))
         .route("/auth/login", get(login::state).post(login::start).delete(login::cancel))
         .route("/auth/login/input", post(login::input))
         .route("/auth/token", post(claude::set_token))

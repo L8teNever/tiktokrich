@@ -21,6 +21,10 @@ pub struct Message {
     pub files: Vec<String>,
 }
 
+fn one() -> u8 {
+    1
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Chat {
     pub id: String,
@@ -28,6 +32,9 @@ pub struct Chat {
     pub model: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Claude-Konto (1 oder 2); die Session liegt im Ordner dieses Kontos
+    #[serde(default = "one")]
+    pub account: u8,
     pub created: u64,
     pub updated: u64,
     #[serde(default)]
@@ -39,6 +46,7 @@ pub struct ChatInfo {
     id: String,
     title: String,
     model: String,
+    account: u8,
     updated: u64,
 }
 
@@ -90,7 +98,7 @@ impl Store {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
-            .map(|c| ChatInfo { id: c.id, title: c.title, model: c.model, updated: c.updated })
+            .map(|c| ChatInfo { id: c.id, title: c.title, model: c.model, account: c.account, updated: c.updated })
             .collect();
         out.sort_by(|a, b| b.updated.cmp(&a.updated));
         out

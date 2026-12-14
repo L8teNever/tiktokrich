@@ -1,6 +1,6 @@
 // tiktokrich – Web-Oberfläche (ohne Build-Schritt, ohne Abhängigkeiten)
 const $ = (id) => document.getElementById(id);
-const state = { chats: [], current: null, models: [], defaultModel: "sonnet", running: false, loginTimer: null };
+const state = { chats: [], current: null, models: [], defaultModel: "sonnet", running: false, loginTimer: null, accounts: [], loginAcc: 1, usageTimer: null };
 
 async function api(path, opts = {}) {
   const res = await fetch("/api" + path, {
@@ -23,9 +23,8 @@ function show(screen) {
 async function boot() {
   const s = await api("/session");
   if (!s.unlocked) return show("lock");
-  const st = await api("/auth/status").catch((e) => ({ loggedIn: false, error: e.message }));
-  if (!st.loggedIn) return openLogin(st.error);
-  $("account-name").textContent = st.email || (st.tokenLogin ? "Token-Login" : "Angemeldet");
+  await loadAccounts();
+  if (!state.accounts.some((a) => a.loggedIn)) return openLogin(1);
   show("app");
   await Promise.all([loadModels(), loadChats()]);
   if (state.chats[0]) openChat(state.chats[0].id); else newChatView();
@@ -38,7 +37,11 @@ $("lock-form").onsubmit = async (e) => {
 };
 
 // ---------- Claude-Login (claude auth login im Hintergrund-Terminal) ----------
-async function openLogin(err) {
+async function openLogin(acc, err) {
+  state.loginAcc = acc === 2 ? 2 : 1;
+  const other = state.accounts.some((a) => a.loggedIn);
+  $("login-title").textContent = other || acc === 2 ? `Claude-Konto ${state.loginAcc} verbinden` : "Mit Claude anmelden";
+  $("login-back").classList.toggle("hidden", !other);
   show("login");
   $("login-err").textContent = err || "";
   const st = await api("/auth/login").catch(() => ({ active: false }));
@@ -67,7 +70,7 @@ function pollLogin() {
     renderLogin(st);
     if (!st.active || !st.running) {
       clearInterval(state.loginTimer);
-      const status = await api("/auth/status").catch(() => ({}));
+      const status = await api(`/auth/status?account=${state.loginAcc}`).catch(() => ({}));
       if (status.loggedIn) boot();
       else if (st.active) $("login-err").textContent = "Anmeldung nicht geklappt – siehe Terminal-Ausgabe. Nochmal versuchen?";
     }
@@ -77,7 +80,7 @@ function pollLogin() {
 $("login-start").onclick = async () => {
   $("login-err").textContent = "";
   try {
-    const st = await api("/auth/login", { method: "POST", body: { console: $("login-console").checked } });
+    const st = await api("/auth/login", { method: "POST", body: { console: $("login-console").checked, account: state.loginAcc } });
     renderLogin(st);
     pollLogin();
   } catch (e) { $("login-err").textContent = e.message; }
@@ -100,15 +103,116 @@ $("login-cancel").onclick = async () => {
 
 $("token-form").onsubmit = async (e) => {
   e.preventDefault();
-  try { await api("/auth/token", { method: "POST", body: { token: $("token").value } }); $("token").value = ""; boot(); }
+  try { await api("/auth/token", { method: "POST", body: { token: $("token").value, account: state.loginAcc } }); $("token").value = ""; boot(); }
   catch (err) { $("login-err").textContent = err.message; }
 };
 
-$("logout").onclick = async () => {
-  if (!confirm("Claude-Login auf diesem Server abmelden?")) return;
-  await api("/auth/logout", { method: "POST" });
-  openLogin();
+$("login-back").onclick = async () => {
+  clearInterval(state.loginTimer);
+  await api("/auth/login", { method: "DELETE" }).catch(() => {});
+  boot();
 };
+
+// ---------- Konten & Limits ----------
+async function loadAccounts() {
+  const r = await api("/accounts").catch(() => ({ accounts: [] }));
+  state.accounts = r.accounts;
+  renderAccounts();
+}
+
+function resetIn(iso) {
+  const ms = new Date(iso) - Date.now();
+  if (!iso || isNaN(ms) || ms <= 0) return "";
+  const min = Math.round(ms / 60000), h = Math.floor(min / 60);
+  if (h >= 24) return `Reset in ${Math.floor(h / 24)} T ${h % 24} h`;
+  return h ? `Reset in ${h} h ${min % 60} min` : `Reset in ${min} min`;
+}
+
+function renderAccounts() {
+  const box = $("accounts");
+  box.innerHTML = "";
+  const any = state.accounts.some((a) => a.loggedIn);
+  for (const a of state.accounts) {
+    const el = document.createElement("div");
+    el.className = "acc";
+    if (!a.loggedIn) {
+      if (any) {
+        const b = document.createElement("button");
+        b.className = "link small"; b.textContent = `＋ Konto ${a.id} verbinden`;
+        b.onclick = () => openLogin(a.id);
+        el.appendChild(b);
+        box.appendChild(el);
+      }
+      continue;
+    }
+    const head = document.createElement("div");
+    head.className = "acc-head";
+    const name = document.createElement("div");
+    name.className = "small";
+    name.textContent = `${a.id} · ${a.email || (a.tokenLogin ? "Token-Login" : "Angemeldet")}${a.subscriptionType ? " (" + a.subscriptionType + ")" : ""}`;
+    const out = document.createElement("button");
+    out.className = "link small"; out.textContent = "Abmelden";
+    out.onclick = async () => {
+      if (!confirm(`Claude-Konto ${a.id} auf diesem Server abmelden?`)) return;
+      await api(`/auth/logout?account=${a.id}`, { method: "POST" });
+      boot();
+    };
+    head.append(name, out);
+    el.appendChild(head);
+    const u = a.usage || {};
+    for (const w of u.windows || []) {
+      const pct = Math.max(0, Math.min(100, Math.round(w.percent)));
+      const row = document.createElement("div");
+      row.className = "usage";
+      row.innerHTML = '<div class="u-line small"><span></span><b></b></div><div class="bar"><i></i></div><div class="u-reset muted"></div>';
+      row.querySelector("span").textContent = w.label;
+      row.querySelector("b").textContent = pct + " %";
+      const fill = row.querySelector("i");
+      fill.style.width = pct + "%";
+      fill.className = pct >= 90 ? "hi" : pct >= 70 ? "mid" : "";
+      row.querySelector(".u-reset").textContent = resetIn(w.resets_at);
+      el.appendChild(row);
+    }
+    if (u.error) {
+      const e = document.createElement("div");
+      e.className = "small muted"; e.textContent = u.error;
+      el.appendChild(e);
+    }
+    box.appendChild(el);
+  }
+  renderAccountSelect();
+}
+
+// Konto-Auswahl im Kopf: nur sichtbar, wenn beide Konten verbunden sind
+function renderAccountSelect(chat) {
+  const sel = $("account");
+  const logged = state.accounts.filter((a) => a.loggedIn);
+  sel.classList.toggle("hidden", logged.length < 2);
+  const cur = chat !== undefined ? chat : state.current;
+  const want = cur ? cur.account : Number(localStorage.getItem("account")) || logged[0]?.id || 1;
+  sel.innerHTML = "";
+  for (const a of logged) {
+    const o = document.createElement("option");
+    o.value = a.id; o.textContent = `Konto ${a.id}`; o.title = a.email || "";
+    o.selected = a.id === want;
+    sel.appendChild(o);
+  }
+  // an ein Konto gebunden, sobald im Chat geschrieben wurde (die Session liegt im Konto)
+  sel.disabled = !!(cur && cur.messages && cur.messages.length);
+}
+
+$("account").onchange = async () => {
+  const acc = Number($("account").value);
+  localStorage.setItem("account", acc);
+  if (state.current) {
+    const c = await api(`/chats/${state.current.id}`, { method: "PATCH", body: { account: acc } }).catch(() => null);
+    if (c) state.current.account = c.account;
+  }
+};
+
+// Limits regelmäßig auffrischen (Server hält sie 60 s im Cache)
+clearInterval(state.usageTimer);
+state.usageTimer = setInterval(() => { if (!document.hidden && !$("app").classList.contains("hidden")) loadAccounts(); }, 60000);
 
 // ---------- Modelle ----------
 async function loadModels() {
@@ -169,6 +273,7 @@ function newChatView() {
   state.current = null;
   $("chat-title").textContent = "Neuer Chat";
   renderModels(localStorage.getItem("model") || state.defaultModel);
+  renderAccountSelect(null);
   renderMessages([]);
   renderChatList();
   $("input").focus();
@@ -179,6 +284,7 @@ async function openChat(id) {
   state.current = chat;
   $("chat-title").textContent = chat.title;
   renderModels(chat.model);
+  renderAccountSelect(chat);
   renderMessages(chat.messages);
   renderChatList();
   setRunning(chat.running);
@@ -386,7 +492,8 @@ $("composer").onsubmit = async (e) => {
   if (!text || state.running) return;
   const model = $("model").value;
   if (!state.current) {
-    state.current = await api("/chats", { method: "POST", body: { model } });
+    const account = $("account").classList.contains("hidden") ? undefined : Number($("account").value);
+    state.current = await api("/chats", { method: "POST", body: { model, account } });
     state.current.messages = [];
   }
   const id = state.current.id;
@@ -394,6 +501,7 @@ $("composer").onsubmit = async (e) => {
   const box = $("messages");
   if (!state.current.messages.length) box.innerHTML = "";
   state.current.messages.push({ role: "user", text });
+  renderAccountSelect();
   box.appendChild(messageEl({ role: "user", text }));
   const out = document.createElement("div");
   out.className = "msg assistant cursor";
@@ -457,7 +565,9 @@ $("composer").onsubmit = async (e) => {
       const chat = await api(`/chats/${id}`).catch(() => null);
       if (chat) { state.current = chat; $("chat-title").textContent = chat.title; }
     }
+    renderAccountSelect();
     loadChats();
+    loadAccounts();
   }
 };
 

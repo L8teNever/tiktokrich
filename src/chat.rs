@@ -40,16 +40,20 @@ pub async fn list(State(app): State<App>) -> Json<Value> {
 #[derive(Deserialize, Default)]
 pub struct CreateBody {
     model: Option<String>,
+    account: Option<u8>,
 }
 
 pub async fn create(State(app): State<App>, body: Option<Json<CreateBody>>) -> Result<Json<Chat>, ApiErr> {
-    let model = body.and_then(|b| b.0.model).filter(|m| valid_model(m)).unwrap_or_else(|| app.cfg.default_model.clone());
+    let (model, account) = body.map(|b| (b.0.model, b.0.account)).unwrap_or_default();
+    let model = model.filter(|m| valid_model(m)).unwrap_or_else(|| app.cfg.default_model.clone());
+    let account = if account == Some(2) { 2 } else { 1 };
     let t = now();
     let chat = Chat {
         id: uuid::Uuid::new_v4().to_string(),
         title: "Neuer Chat".into(),
         model,
         session_id: None,
+        account,
         created: t,
         updated: t,
         messages: vec![],
@@ -75,6 +79,7 @@ pub async fn get(State(app): State<App>, Path(id): Path<String>) -> Result<Json<
 pub struct RenameBody {
     title: Option<String>,
     model: Option<String>,
+    account: Option<u8>,
 }
 
 pub async fn rename(State(app): State<App>, Path(id): Path<String>, Json(body): Json<RenameBody>) -> Result<Json<Chat>, ApiErr> {
@@ -84,6 +89,12 @@ pub async fn rename(State(app): State<App>, Path(id): Path<String>, Json(body): 
     }
     if let Some(m) = body.model.filter(|m| valid_model(m)) {
         chat.model = m;
+    }
+    // das Konto lässt sich nur wechseln, solange noch nichts geschrieben wurde (die Session hängt am Konto)
+    if let Some(a @ (1 | 2)) = body.account {
+        if chat.messages.is_empty() && chat.session_id.is_none() {
+            chat.account = a;
+        }
     }
     app.store.save(&chat).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(chat))
@@ -190,7 +201,7 @@ async fn run(app: App, mut chat: Chat, prompt: String, tx: mpsc::Sender<Value>, 
             app.cfg.work_dir()
         }
     };
-    let spawned = claude::command(&app.cfg)
+    let spawned = claude::command(&app.cfg, chat.account)
         .current_dir(&dir)
         .args(&args)
         .stdin(Stdio::piped())

@@ -23,7 +23,7 @@
   <section id="login" class="screen hidden">
     <div class="card">
       <div class="logo">✳</div>
-      <h1>Mit Claude anmelden</h1>
+      <h1 id="login-title">Mit Claude anmelden</h1>
       <p class="muted">Im Hintergrund läuft <code>claude auth login</code> im Terminal. Du meldest dich nur bei Claude an und fügst den Code hier ein.</p>
 
       <div id="login-step1">
@@ -45,6 +45,7 @@
 
       <p class="muted" id="login-wait"></p>
       <p class="error" id="login-err"></p>
+      <button class="link hidden" id="login-back">← Zurück</button>
       <details>
         <summary>Terminal-Ausgabe</summary>
         <pre id="login-out"></pre>
@@ -65,16 +66,14 @@
     <aside id="side">
       <button class="primary wide" id="new-chat">＋ Neuer Chat</button>
       <nav id="chat-list"></nav>
-      <div class="account">
-        <div id="account-name" class="small muted"></div>
-        <button class="link small" id="logout">Abmelden</button>
-      </div>
+      <div id="accounts"></div>
     </aside>
     <div id="backdrop"></div>
     <main>
       <header>
         <button id="menu" class="icon" aria-label="Menü">☰</button>
         <div id="chat-title">Neuer Chat</div>
+        <select id="account" class="hidden" title="Claude-Konto"></select>
         <select id="model" title="Modell"></select>
       </header>
       <div id="messages">

@@ -36,15 +36,16 @@ impl Config {
             run_timeout_s: var("RUN_TIMEOUT_S").and_then(|p| p.parse().ok()).unwrap_or(1800),
             skills_dir: var("SKILLS_DIR").map(PathBuf::from).filter(|p| p.join("skills").is_dir()),
         };
-        for d in [cfg.claude_dir(), cfg.work_dir(), cfg.data_dir.join("chats")] {
+        for d in [cfg.claude_dir(1), cfg.claude_dir(2), cfg.work_dir(), cfg.data_dir.join("chats")] {
             std::fs::create_dir_all(d)?;
         }
         Ok(cfg)
     }
 
     /// CLAUDE_CONFIG_DIR: hier speichert die CLI Login (.credentials.json) und Sessions
-    pub fn claude_dir(&self) -> PathBuf {
-        self.data_dir.join("claude")
+    /// Konto 1 liegt wie bisher in `claude/`, Konto 2 in `claude2/` (eigene Sessions, deshalb ist ein Chat an ein Konto gebunden)
+    pub fn claude_dir(&self, acc: u8) -> PathBuf {
+        self.data_dir.join(if acc == 2 { "claude2" } else { "claude" })
     }
 
     /// fester Arbeitsordner: die CLI legt Sessions pro Ordner ab, --resume braucht denselben
@@ -58,7 +59,7 @@ impl Config {
     }
 
     /// Token aus `claude setup-token` (Alternative zum Browser-Login)
-    pub fn token_file(&self) -> PathBuf {
-        self.data_dir.join("oauth_token")
+    pub fn token_file(&self, acc: u8) -> PathBuf {
+        self.data_dir.join(if acc == 2 { "oauth_token2" } else { "oauth_token" })
     }
 }

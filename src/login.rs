@@ -31,12 +31,12 @@ pub struct Session {
 }
 
 impl Session {
-    fn start(app: &App, console: bool) -> anyhow::Result<Self> {
+    fn start(app: &App, console: bool, acc: u8) -> anyhow::Result<Self> {
         let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 1000, pixel_width: 0, pixel_height: 0 })?;
         let mut cmd = CommandBuilder::new(&app.cfg.claude_bin);
         cmd.args(["auth", "login", if console { "--console" } else { "--claudeai" }]);
         cmd.cwd(app.cfg.work_dir());
-        cmd.env("CLAUDE_CONFIG_DIR", app.cfg.claude_dir());
+        cmd.env("CLAUDE_CONFIG_DIR", app.cfg.claude_dir(acc));
         cmd.env("BROWSER", "/bin/true"); // kein Browser im Container: nur den Link ausgeben
         cmd.env("TERM", "xterm-256color");
         cmd.env("DISABLE_AUTOUPDATER", "1");
@@ -120,16 +120,19 @@ pub fn plain(s: &str) -> String {
 pub struct StartBody {
     #[serde(default)]
     console: bool,
+    #[serde(default)]
+    account: u8,
 }
 
 pub async fn start(State(app): State<App>, body: Option<Json<StartBody>>) -> Result<Json<Value>, (StatusCode, String)> {
-    let console = body.map(|b| b.console).unwrap_or_default();
+    let (console, acc) = body.map(|b| (b.console, b.account)).unwrap_or_default();
+    let acc = if acc == 2 { 2 } else { 1 };
     let mut slot = app.login.lock().unwrap();
     if let Some(old) = slot.as_mut() {
         old.kill();
     }
     *slot = None;
-    let s = Session::start(&app, console).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Login nicht startbar: {e}")))?;
+    let s = Session::start(&app, console, acc).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Login nicht startbar: {e}")))?;
     *slot = Some(s);
     Ok(Json(slot.as_mut().unwrap().view()))
 }
