@@ -269,7 +269,67 @@ function setRunning(on) {
 $("stop").onclick = () => state.current && api(`/chats/${state.current.id}/stop`, { method: "POST" });
 
 $("input").addEventListener("input", autosize);
+// ---------- /-Befehle vorschlagen ----------
+const slash = { items: [], sel: 0 };
+
+function slashUpdate() {
+  const v = $("input").value;
+  const m = v.match(/^\/([\w-]*)$/);
+  const box = $("slash");
+  if (!m) { box.classList.add("hidden"); slash.items = []; return; }
+  const q = m[1].toLowerCase();
+  slash.items = STYLES.filter(([cmd, name, desc]) => !q || cmd.includes(q) || name.toLowerCase().includes(q) || desc.toLowerCase().includes(q))
+    .sort((a, b) => (b[0].startsWith(q) ? 1 : 0) - (a[0].startsWith(q) ? 1 : 0));
+  slash.sel = Math.min(slash.sel, Math.max(0, slash.items.length - 1));
+  box.innerHTML = "";
+  if (!slash.items.length) {
+    box.innerHTML = '<div class="slash-empty">Kein Befehl gefunden</div>';
+  }
+  slash.items.forEach(([cmd, name, desc, ex], i) => {
+    const row = document.createElement("div");
+    row.className = "slash-item" + (i === slash.sel ? " sel" : "");
+    row.innerHTML = `<div><b>/${esc(cmd)}</b> <span class="muted">${esc(name)}</span></div><div class="small muted">${esc(desc)} · z. B. „${esc(ex)}“</div>`;
+    row.onmousedown = (e) => { e.preventDefault(); slashPick(i); };
+    row.onmousemove = () => { if (slash.sel !== i) { slash.sel = i; slashMark(); } };
+    box.appendChild(row);
+  });
+  box.classList.remove("hidden");
+}
+
+function slashMark() {
+  [...$("slash").children].forEach((el, i) => el.classList.toggle("sel", i === slash.sel));
+  $("slash").children[slash.sel]?.scrollIntoView({ block: "nearest" });
+}
+
+function slashPick(i) {
+  const it = slash.items[i];
+  if (!it) return;
+  const t = $("input");
+  t.value = `/${it[0]} `;
+  slashUpdate();
+  t.focus(); autosize();
+}
+
+$("input").addEventListener("input", () => { slash.sel = 0; slashUpdate(); });
+$("input").addEventListener("blur", () => $("slash").classList.add("hidden"));
+$("input").addEventListener("focus", slashUpdate);
+
 $("input").addEventListener("keydown", (e) => {
+  if (slash.items.length && !$("slash").classList.contains("hidden")) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const n = slash.items.length;
+      slash.sel = (slash.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+      slashMark();
+      return;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      slashPick(slash.sel);
+      return;
+    }
+    if (e.key === "Escape") { e.preventDefault(); $("slash").classList.add("hidden"); return; }
+  }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
     e.preventDefault();
     $("composer").requestSubmit();
@@ -359,11 +419,23 @@ $("composer").onsubmit = async (e) => {
   }
 };
 
+// [Befehl, Name, Beschreibung, Beispiel]
 const STYLES = [
-  ["ps2", "PS2-Game"], ["sims", "Sims"], ["roblox", "Roblox"], ["minecraft", "Minecraft"], ["low-poly", "Low-Poly"],
-  ["anthropic", "Launch-Film"], ["vox", "Vox-Collage"], ["kurzgesagt", "Kurzgesagt"], ["dan-koe", "Line-Art"],
-  ["stick-figure", "Strichmännchen + Stimme"], ["zach-3d-films", "3D-Erklärfilm + Stimme"], ["map-route", "Karten-Route"],
-  ["breakdown", "Explosionsansicht"], ["graph", "Graph"], ["minimalistic-graphics", "Minimal"],
+  ["ps2", "PS2-Game", "PlayStation-2-Spielszene mit Radar, Fahndungssternen und MISSION PASSED", "Oma flieht vor der Polizei"],
+  ["sims", "Sims", "Life-Sim von 2004: aufgeschnittenes Haus, schwebender Kristall, Bedürfnis-Balken", "mein Sim versucht Toast zu machen"],
+  ["roblox", "Roblox", "Klötzchen-Spielwelt mit Ein-Wort-Untertiteln", "der Boden ist Lava, in der Schule"],
+  ["minecraft", "Minecraft", "Voxel-Bau, der sich Block für Block selbst aufbaut", "kleines Häuschen Block für Block"],
+  ["low-poly", "Low-Poly", "PS1-3D mit groben Pixeln und wackligen Kanten", "der Hund, der 10 Jahre am Bahnhof wartete"],
+  ["anthropic", "Launch-Film", "ruhiger Film: fester Horizont, ganze Welten wechseln drumherum", "jeder Horizont, den Menschen überquert haben"],
+  ["vox", "Vox-Collage", "Papier-Collage-Erklärung mit Pop-up-Karte, rotem Faden, Textmarker", "warum Flugzeuge Tibet meiden"],
+  ["kurzgesagt", "Kurzgesagt", "Flat-Vektor-Weltall mit leuchtenden Planeten und Etiketten", "passen alle Planeten zwischen Erde und Mond?"],
+  ["dan-koe", "Line-Art", "Schwarz-weiße Strichzeichnung: ein Punkt wächst zum Baum", "eine Entscheidung, dann die nächste"],
+  ["stick-figure", "Strichmännchen + Stimme", "Strichmännchen-Erklärvideo mit Sprecher, Musik und Effekten", "warum trugen Piraten Augenklappen?"],
+  ["zach-3d-films", "3D-Erklärfilm + Stimme", "3D-Cartoon-„Was wäre wenn“, getaktet auf den Sprecher", "hält eine Ritterrüstung einen Pfeil auf?"],
+  ["map-route", "Karten-Route", "3D-Stadtkarte, auf der sich eine Route selbst zeichnet", "von zu Hause zum Gym, 2,8 km"],
+  ["breakdown", "Explosionsansicht", "ein Handy fällt auseinander, jedes Teil beschriftet", "mein Handy, jedes Teil beschriftet"],
+  ["graph", "Graph", "eine Linie und eine große Zahl, die hochzählt", "0 auf 100.000 Follower in 9 Monaten"],
+  ["minimalistic-graphics", "Minimal", "feine Stufen und ein weißer Punkt", "jeder Schritt wirkt klein, bis du zurückschaust"],
 ];
 const TOOL_NAMES = { Bash: "Shell", Read: "liest", Write: "schreibt", Edit: "ändert", Glob: "sucht Dateien", Grep: "sucht", Skill: "lädt Skill", TodoWrite: "plant" };
 

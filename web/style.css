@@ -71,7 +71,7 @@ header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; bord
 .cursor::after { content: "▍"; color: var(--accent); animation: blink 1s steps(2) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 
-#composer { display: flex; gap: 8px; align-items: flex-end; padding: 12px max(16px, calc((100% - 760px) / 2)) max(16px, env(safe-area-inset-bottom)); }
+#composer { position: relative; display: flex; gap: 8px; align-items: flex-end; padding: 12px max(16px, calc((100% - 760px) / 2)) max(16px, env(safe-area-inset-bottom)); }
 #input { flex: 1; resize: none; max-height: 220px; border-radius: var(--r); padding: 12px 14px; background: var(--card); }
 #send, #stop { width: 44px; height: 44px; border-radius: 12px; padding: 0; font-size: 18px; }
 
@@ -99,3 +99,12 @@ label.small { display: flex; align-items: center; gap: 8px; color: var(--muted);
 .media figcaption span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .media figcaption a { color: var(--accent); text-decoration: none; white-space: nowrap; }
 .meta.tool { align-self: flex-start; }
+
+/* /-Befehle */
+#slash { position: absolute; left: max(16px, calc((100% - 760px) / 2)); right: max(16px, calc((100% - 760px) / 2)); bottom: calc(100% - 4px);
+  max-height: min(360px, 55vh); overflow-y: auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 6px; box-shadow: 0 10px 30px #0008; z-index: 4; }
+.slash-item { padding: 8px 10px; border-radius: 8px; cursor: pointer; line-height: 1.35; }
+.slash-item.sel { background: #ffffff14; }
+.slash-item b { color: var(--accent); font-weight: 600; }
+.slash-empty { padding: 8px 10px; color: var(--muted); font-size: 14px; }
